@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use clap::Parser;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser};
 use futures::stream::StreamExt;
 use indicatif::ProgressBar;
 use joinery::JoinableIterator as _;
@@ -162,6 +162,11 @@ const EXAMPLES: &str = r#"Examples:
     --artifact public/test_info/wptreport.json \
     autoland:96d0d3eb9f85dd16ed1b56a20f010160f95138ac
 
+  # Reuse the WPT options, overriding the output directory for this run.
+  # wpt.json: {"out-dir":"./artifacts","job-type-re":"web-platform-tests","artifact":["public/test_info/wptreport.json"]}
+  treeherder-dl --preset wpt.json --out-dir ./reports \
+    autoland:96d0d3eb9f85dd16ed1b56a20f010160f95138ac
+
   # Several pushes at once, mixing projects; preview without downloading.
   treeherder-dl --out-dir ./artifacts --dry-run \
     --artifact public/logs/live_backing.log \
@@ -177,6 +182,10 @@ const EXAMPLES: &str = r#"Examples:
 #[derive(Debug, Parser)]
 #[clap(about, version, after_long_help = EXAMPLES)]
 struct Cli {
+    /// Read defaults from a JSON object keyed by long option names without `--`.
+    /// Command-line options take precedence, including replacing the entire `artifact` list.
+    #[clap(long, value_name = "FILE")]
+    preset: Option<PathBuf>,
     #[clap(flatten)]
     options: Options,
     /// Refs. to the revision at the tip of TreeHerder push(es), of the form
@@ -187,6 +196,7 @@ struct Cli {
 
 #[derive(Debug, Parser)]
 struct Options {
+    /// Output directory. Required unless supplied by the preset.
     #[clap(long)]
     out_dir: PathBuf,
     #[clap(long = "job-type-re")]
@@ -199,8 +209,100 @@ struct Options {
     treeherder_host: Url,
     #[clap(long, default_value = "https://firefox-ci-tc.services.mozilla.com")]
     taskcluster_host: Url,
-    #[clap(short, long)]
+    /// Preview downloads. Use `--dry-run=false` to override a dry-run preset.
+    #[clap(short, long, action = clap::ArgAction::Set, num_args = 0..=1,
+        require_equals = true, default_missing_value = "true", default_value = "false")]
     dry_run: bool,
+}
+
+impl Cli {
+    fn parse_with_preset() -> Self {
+        // Let clap locate --preset without requiring an output directory until defaults are loaded.
+        let command = Self::command().mut_arg("out_dir", |arg| {
+            arg.required(false).required_unless_present("preset")
+        });
+        let mut matches = command.get_matches();
+        if let Some(path) = matches.get_one::<PathBuf>("preset") {
+            let command = fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|data| Self::with_defaults(&data))
+                .unwrap_or_else(|e| {
+                    Self::command()
+                        .error(
+                            clap::error::ErrorKind::InvalidValue,
+                            format!("{}: {e:#}", path.display()),
+                        )
+                        .exit()
+                });
+            matches = command.get_matches();
+        }
+        Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit())
+    }
+
+    fn with_defaults(data: &[u8]) -> anyhow::Result<clap::Command> {
+        let defaults: BTreeMap<String, Value> = serde_json::from_slice(data)?;
+        let options = Options::command();
+        let mut command = Self::command();
+        for (name, value) in defaults {
+            let arg = options
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(&name))
+                .with_context(|| format!("unknown preset option `{name}`"))?;
+            let values: Vec<String> = match (name.as_str(), value) {
+                ("artifact", items @ Value::Array(_)) => serde_json::from_value(items)
+                    .context("expected a list of strings for `artifact`")?,
+                ("dry-run", Value::Bool(flag)) => vec![flag.to_string()],
+                ("max-parallel", Value::Number(n)) => vec![n.to_string()],
+                (_, Value::String(s)) => vec![s],
+                _ => anyhow::bail!("unexpected value for preset option `{name}`"),
+            };
+            // Use clap's existing parsers and keep explicit arguments ahead of preset defaults.
+            command = command.mut_arg(arg.get_id(), |arg| {
+                arg.required(false).default_values(values)
+            });
+        }
+        Ok(command)
+    }
+}
+
+#[test]
+fn preset_defaults_and_overrides() {
+    let cmd = Cli::with_defaults(
+        br#"{"out-dir":"wpt","artifact":["one","two"],"max-parallel":3,"dry-run":true}"#,
+    )
+    .unwrap();
+    let defaults = cmd.clone().try_get_matches_from(["dl"]).unwrap();
+    let opts = Cli::from_arg_matches(&defaults).unwrap().options;
+    assert_eq!(opts.out_dir, PathBuf::from("wpt"));
+    assert_eq!(opts.artifact_names, ["one", "two"]);
+    assert_eq!(opts.max_parallel_artifact_downloads.get(), 3);
+    assert!(opts.dry_run);
+
+    let args = [
+        "dl",
+        "--out-dir=logs",
+        "--artifact=three",
+        "--dry-run=false",
+    ];
+    let overrides = cmd.try_get_matches_from(args).unwrap();
+    let opts = Cli::from_arg_matches(&overrides).unwrap().options;
+    assert_eq!(opts.out_dir, PathBuf::from("logs"));
+    assert_eq!(opts.artifact_names, ["three"]);
+    assert_eq!(opts.max_parallel_artifact_downloads.get(), 3);
+    assert!(!opts.dry_run);
+}
+
+#[test]
+fn validate_preset_options() {
+    assert!(Cli::with_defaults(br#"{"typo":true}"#).is_err());
+    for preset in [
+        r#"{}"#,
+        r#"{"out-dir":"logs","max-parallel":0}"#,
+        r#"{"out-dir":"logs","job-type-re":"["}"#,
+    ] {
+        let command = Cli::with_defaults(preset.as_bytes()).unwrap();
+        assert!(command.try_get_matches_from(["dl"]).is_err());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -245,7 +347,9 @@ async fn main() -> ExitCode {
         .parse_default_env()
         .init();
 
-    let Cli { options, revisions } = Cli::parse();
+    let Cli {
+        options, revisions, ..
+    } = Cli::parse_with_preset();
 
     static APP_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 

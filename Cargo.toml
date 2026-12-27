@@ -19,7 +19,7 @@ eula = false
 [dependencies]
 anyhow = "1.0.98"
 bytes = "1"
-clap = { version = "4.4.2", features = ["derive"] }
+clap = { version = "4.4.2", features = ["derive", "string"] }
 env_logger = "0.11.8"
 futures = { version = "0.3.28", default-features = false, features = ["std"] }
 indicatif = { version = "0.18.3", features = ["futures"] }
