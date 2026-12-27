@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     str::FromStr,
+    sync::Arc,
 };
 
 use anyhow::Context as _;
@@ -193,6 +194,8 @@ struct Options {
     job_type_name_regex: Option<Regex>,
     #[clap(long = "artifact")]
     artifact_names: Vec<String>,
+    /// Maximum simultaneous artifact downloads across all revisions. The same
+    /// limit applies separately to concurrent revision lookups.
     #[clap(long = "max-parallel", default_value = "10")]
     max_parallel_artifact_downloads: NonZeroU8,
     #[clap(long, default_value = "https://treeherder.mozilla.org")]
@@ -255,43 +258,42 @@ async fn main() -> ExitCode {
         .build()
         .unwrap();
 
-    let mut exit_code = ExitCode::SUCCESS;
-    for rev_ref in revisions {
-        match get_artifacts_for_revision(&client, &options, &rev_ref).await {
-            Ok(()) => (),
-            Err(AlreadyReportedToCommandLine) => {
-                exit_code = 1.into();
-            }
-        }
-    }
-    exit_code
+    get_artifacts(&client, &options, &revisions).await
 }
 
 struct AlreadyReportedToCommandLine;
 
-async fn get_artifacts_for_revision(
+async fn get_jobs_for_revision(
     client: &Client,
     options: &Options,
     revision: &RevisionRef,
-) -> Result<(), AlreadyReportedToCommandLine> {
+    progress_bar: &ProgressBar,
+) -> Result<Vec<Job>, AlreadyReportedToCommandLine> {
     let Options {
-        out_dir,
         job_type_name_regex,
-        artifact_names,
-        max_parallel_artifact_downloads,
         treeherder_host,
-        taskcluster_host,
-        dry_run,
+        ..
     } = options;
     let RevisionRef {
         project: project_name,
         hash: revision,
     } = revision;
 
-    log::info!(
-        "fetching revision(s) from `{project_name}`: {:?}",
-        [&revision]
-    );
+    // Other revisions may already be downloading while this lookup logs.
+    macro_rules! report {
+        ($level:ident, $($args:tt)*) => {
+            if log::log_enabled!(log::Level::$level) {
+                let write = || log::log!(log::Level::$level, $($args)*);
+                if progress_bar.length() == Some(0) {
+                    write();
+                } else {
+                    progress_bar.suspend(write);
+                }
+            }
+        };
+    }
+
+    report!(Info, "fetching revision `{project_name}:{revision}`");
 
     let revision_url =
         format!("{treeherder_host}api/project/{project_name}/push/?revision={revision}");
@@ -305,7 +307,7 @@ async fn get_artifacts_for_revision(
         {
             Ok(ok) => ok,
             Err(e) => {
-                log::error!("failed to `GET` `{revision_url}`: {e:?}");
+                report!(Error, "failed to `GET` `{revision_url}`: {e:?}");
                 return Err(AlreadyReportedToCommandLine);
             }
         }
@@ -321,17 +323,21 @@ async fn get_artifacts_for_revision(
     {
         Ok(ok) => ok,
         Err(e) => {
-            log::error!("{e:?}");
+            report!(Error, "{e:?}");
             return Err(AlreadyReportedToCommandLine);
         }
     };
 
     assert!(results.len() == usize::try_from(count).unwrap());
     if count > 1 {
-        log::warn!("more than one `result` found for specified push");
+        report!(
+            Warn,
+            "more than one `result` found for `{project_name}:{revision}`"
+        );
     } else if count == 0 {
-        log::error!(
-            "no `results` found; does the push you specified exist at the specified project?"
+        report!(
+            Error,
+            "no `results` found for `{project_name}:{revision}`. Does this push exist?"
         );
         return Err(AlreadyReportedToCommandLine);
     }
@@ -350,7 +356,7 @@ async fn get_artifacts_for_revision(
         {
             Ok(ok) => ok,
             Err(e) => {
-                log::error!("{e:?}");
+                report!(Error, "{e:?}");
                 return Err(AlreadyReportedToCommandLine);
             }
         };
@@ -364,7 +370,7 @@ async fn get_artifacts_for_revision(
         }) {
             Ok(ok) => ok,
             Err(e) => {
-                log::error!("{e:?}");
+                report!(Error, "{e:?}");
                 return Err(AlreadyReportedToCommandLine);
             }
         };
@@ -372,8 +378,9 @@ async fn get_artifacts_for_revision(
         let expected_count = *expected_all_jobs_count.get_or_insert(all_jobs_count);
         jobs.extend(page_jobs);
         page_count += 1;
-        log::debug!(
-            "fetched page {page_count} of jobs ({}/{expected_count} so far)",
+        report!(
+            Debug,
+            "fetched page {page_count} of jobs for push {push_id} ({}/{expected_count} so far)",
             jobs.len()
         );
 
@@ -384,21 +391,26 @@ async fn get_artifacts_for_revision(
     if let Some(expected_count) = expected_all_jobs_count {
         let actual_count = u32::try_from(jobs.len()).unwrap();
         if actual_count != expected_count {
-            log::warn!(
-                "expected {expected_count} job(s) from `{treeherder_host}api/jobs/`, but \
-                collected {actual_count} across {page_count} page(s)"
+            report!(
+                Warn,
+                "expected {expected_count} job(s) for push {push_id} from `{treeherder_host}api/jobs/`, \
+                but collected {actual_count} across {page_count} page(s)"
             );
         }
     }
-    log::info!("found {} job(s) in push {push_id}", jobs.len());
+    report!(
+        Info,
+        "found {} job(s) in push {push_id} for `{project_name}:{revision}`",
+        jobs.len()
+    );
 
     if let Some(job_type_name_regex) = job_type_name_regex {
         jobs.retain(|job| job_type_name_regex.is_match(&job.job_type_name));
     }
 
     if jobs.is_empty() {
-        log::warn!("no jobs selected, exiting");
-        return Ok(());
+        report!(Warn, "no jobs selected for push {push_id}");
+        return Ok(jobs);
     }
 
     if log::log_enabled!(log::Level::Info) {
@@ -416,9 +428,10 @@ async fn get_artifacts_for_revision(
                 .push(&job.result);
             acc
         });
-        log::debug!("summarized job tree: {summarized_job_tree:#?}");
-        log::info!(
-            "selected {} jobs across {} platform/option combos",
+        report!(Debug, "summarized job tree: {summarized_job_tree:#?}");
+        report!(
+            Info,
+            "selected {} jobs across {} platform/option combos for push {push_id}",
             jobs.len(),
             jobs.iter()
                 .map(|job| (&job.platform, &job.platform_option))
@@ -427,28 +440,69 @@ async fn get_artifacts_for_revision(
         );
     }
 
-    let artifacts_len = u64::try_from(jobs.len())
-        .expect("number of jobs exceeds `u64::MAX` (!?)")
-        .checked_mul(
-            artifact_names
-                .len()
-                .try_into()
-                .expect("number of artifacts exceeds `u64::MAX` (!?)"),
-        )
-        .expect("number of job-artifact combos exceeds `u64::MAX` (!?)");
-    let artifacts = tokio_stream::iter(jobs.iter())
-        .flat_map(|job| tokio_stream::iter(artifact_names.iter().map(move |name| (job, name))));
+    Ok(jobs)
+}
 
-    let progress_bar = ProgressBar::new(artifacts_len);
-    progress_bar.tick(); // Force the progress bar to show now, rather than waiting until first
-                         // completion of a download.
+async fn get_artifacts(client: &Client, options: &Options, revisions: &[RevisionRef]) -> ExitCode {
+    let Options {
+        out_dir,
+        artifact_names,
+        max_parallel_artifact_downloads,
+        taskcluster_host,
+        dry_run,
+        ..
+    } = options;
+    let max_parallel = usize::from(max_parallel_artifact_downloads.get());
+    let progress_bar = &ProgressBar::new(0);
+    let mut exit_code = ExitCode::SUCCESS;
+    let mut selected_any_jobs = false;
 
-    let artifacts = artifacts.map(|(job, artifact_name)| {
-        let client = &client;
-        let out_dir = &out_dir;
-        let taskcluster_host = &taskcluster_host;
-        let progress_bar = progress_bar.clone();
+    // Repeated inputs could otherwise race to write the same files.
+    let mut seen = HashSet::new();
+    let revisions = revisions
+        .iter()
+        .filter(|rev| seen.insert((&rev.project, &rev.hash)));
+
+    // A ready revision can start downloading while others are still fetching
+    // their job lists. Interleave the lists before applying the download limit.
+    let artifacts = tokio_stream::iter(revisions)
+        .map(|rev| async move {
+            (
+                &rev.hash,
+                get_jobs_for_revision(client, options, rev, progress_bar).await,
+            )
+        })
+        .buffer_unordered(max_parallel)
+        .flat_map_unordered(max_parallel, |(revision, result)| {
+            let jobs = result.unwrap_or_else(|AlreadyReportedToCommandLine| {
+                exit_code = ExitCode::FAILURE;
+                Vec::new()
+            });
+            selected_any_jobs |= !jobs.is_empty();
+            let artifacts_len = u64::try_from(jobs.len())
+                .expect("number of jobs exceeds `u64::MAX` (!?)")
+                .checked_mul(
+                    artifact_names
+                        .len()
+                        .try_into()
+                        .expect("number of artifacts exceeds `u64::MAX` (!?)"),
+                )
+                .expect("number of job-artifact combos exceeds `u64::MAX` (!?)");
+            if artifacts_len > 0 {
+                progress_bar.inc_length(artifacts_len);
+            }
+
+            tokio_stream::iter(jobs.into_iter().flat_map(move |job| {
+                let job = Arc::new(job);
+                artifact_names
+                    .iter()
+                    .map(move |name| (revision, Arc::clone(&job), name))
+            }))
+        });
+
+    let artifacts = artifacts.map(|(revision, job, artifact_name)| {
         async move {
+            let job = job.as_ref();
             let Job {
                 job_group_symbol,
                 job_type_symbol,
@@ -562,18 +616,16 @@ async fn get_artifacts_for_revision(
             });
         }
     });
-    let max_parallel_artifact_downloads = usize::from(max_parallel_artifact_downloads.get());
     artifacts
-        .buffer_unordered(max_parallel_artifact_downloads)
+        .buffer_unordered(max_parallel)
         .for_each(|()| async { progress_bar.inc(1) })
         .await;
-    progress_bar.suspend(|| {
-        if *dry_run {
-            log::warn!("no action performed, because `--dry-run` was specified")
-        }
-    });
+    progress_bar.finish_and_clear();
+    if *dry_run && selected_any_jobs {
+        log::warn!("no action performed, because `--dry-run` was specified");
+    }
 
-    Ok(())
+    exit_code
 }
 
 async fn get_artifact(
